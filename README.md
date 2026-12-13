@@ -1,5 +1,7 @@
 # Theta Edge Node for Hermes Desktop
 
+![Theta Edge Node](assets/cover.png)
+
 A Hermes Desktop plugin that runs and monitors a Theta Edge Node from a left-hand pane.
 
 > Built for the Nous Research Hermes Agent Plugin Hackathon (Nov 2026).
