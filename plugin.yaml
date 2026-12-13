@@ -6,7 +6,7 @@ manifest_version: 2
 api_version: 1
 kind: standalone
 license: MIT
-homepage: "https://github.com/bonesnasty/hermes-theta-edge-node"
+homepage: "https://github.com/ThetaPollinator/hermes-theta-edge-node"
 tags: [theta, edgecloud, node, wallet, desktop, windows]
 requires_hermes: ">=0.21.5"
 provides_tools:

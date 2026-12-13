@@ -41,7 +41,7 @@ hermes plugins install theta-edge-node
 From this repo:
 
 ```bash
-hermes plugins install https://github.com/bonesnasty/hermes-theta-edge-node
+hermes plugins install https://github.com/ThetaPollinator/hermes-theta-edge-node
 ```
 
 Then open **Capabilities → Plugins** and enable **Theta Edge Node**. The desktop half of a
