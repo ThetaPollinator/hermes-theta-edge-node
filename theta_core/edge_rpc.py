@@ -82,6 +82,14 @@ def summary() -> str:
     return ""
 
 
+def _holder_address(raw_summary: str) -> str:
+    """The summary blob starts with the node holder address (20 bytes hex)."""
+    text = (raw_summary or "").strip()
+    if len(text) >= 42 and text.lower().startswith("0x"):
+        return "0x" + text[2:42].lower()
+    return text
+
+
 def _jobs_page(kind: str, page: int) -> list[dict[str, Any]]:
     result = rpc(
         LAUNCHER_URL,
@@ -163,30 +171,41 @@ def node_status() -> dict[str, Any]:
         "running": False,
         "version": "",
         "holder_address": "",
+        "holder_summary": "",
         "synced": None,
         "peers": None,
         "rewards": None,
+        "rewards_error": "",
         "error": "",
     }
     try:
         status["version"] = _version_text(rpc(EDGECORE_URL, "edgecore.GetVersion", timeout=1.5))
-        status["holder_address"] = summary()
+        raw_summary = summary()
+        status["holder_summary"] = raw_summary
+        status["holder_address"] = _holder_address(raw_summary)
         status["running"] = True
-        status["rewards"] = rewards_summary()
-        try:
-            core = rpc(EDGECORE_URL, "edgecore.GetStatus", timeout=1.5)
-            status["synced"] = _bool_field(core, ("synced", "Synced"))
-            status["peers"] = _int_field(core, ("peers", "Peers"))
-        except EdgeRpcError:
-            pass
-        try:
-            peers = rpc(EDGECORE_URL, "edgecore.GetPeers", timeout=1.5)
-            if isinstance(peers, list):
-                status["peers"] = len(peers)
-            elif isinstance(peers, dict):
-                status["peers"] = _int_field(peers, ("peers", "Peers"))
-        except EdgeRpcError:
-            pass
     except EdgeRpcError as exc:
         status["error"] = str(exc)
+        return status
+    # Rewards come from the launcher RPC (15888), which is sometimes still
+    # starting or not exposed by the app. Its failure must not mark a running
+    # node offline; the pane shows rewards as unavailable.
+    try:
+        status["rewards"] = rewards_summary()
+    except EdgeRpcError as exc:
+        status["rewards_error"] = str(exc)
+    try:
+        core = rpc(EDGECORE_URL, "edgecore.GetStatus", timeout=1.5)
+        status["synced"] = _bool_field(core, ("synced", "Synced"))
+        status["peers"] = _int_field(core, ("peers", "Peers"))
+    except EdgeRpcError:
+        pass
+    try:
+        peers = rpc(EDGECORE_URL, "edgecore.GetPeers", timeout=1.5)
+        if isinstance(peers, list):
+            status["peers"] = len(peers)
+        elif isinstance(peers, dict):
+            status["peers"] = _int_field(peers, ("peers", "Peers"))
+    except EdgeRpcError:
+        pass
     return status

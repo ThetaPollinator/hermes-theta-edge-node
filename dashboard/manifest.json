@@ -1,9 +1,9 @@
 {
   "name": "theta-edge-node",
   "label": "Theta Edge Node",
-  "description": "Edge Node control, rewards and node wallet.",
+  "description": "Edge Node control, uptime, wallet login, TEC sweep and node wallet.",
   "icon": "Server",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "tab": { "hidden": true },
   "api": "plugin_api.py"
 }

@@ -72,6 +72,104 @@ class KeystoreTests(unittest.TestCase):
             with patch.dict(os.environ, {"THETA_DOWNLOADS_DIR": tmp}):
                 self.assertIsNone(keystore.scan_downloads())
 
+    def test_mainnet_extensionless_keystore_is_discovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdata = Path(tmp) / "Roaming"
+            mainnet = (
+                appdata
+                / "Theta Edge Node"
+                / "ThetaEdgeNode"
+                / "edgecore"
+                / "mainnet"
+                / "key"
+                / "encrypted"
+            )
+            mainnet.mkdir(parents=True)
+            path = mainnet / ADDR[2:]
+            path.write_text(json.dumps(keystore.encrypt_keystore(PK, PASSWORD, n=2**14)))
+            data = Path(tmp) / "data"
+            with patch.dict(
+                os.environ,
+                {"APPDATA": str(appdata), "THETA_PLUGIN_DATA_DIR": str(data)},
+            ), patch.dict(os.environ, {}, clear=False):
+                saved = os.environ.pop("THETA_KEYSTORE_DIR", None)
+                try:
+                    self.assertEqual(keystore.keystore_dir(), mainnet)
+                    self.assertEqual(keystore.latest_keystore(), path)
+                    self.assertEqual(keystore.keystore_address(path), ADDR)
+                finally:
+                    if saved is not None:
+                        os.environ["THETA_KEYSTORE_DIR"] = saved
+
+    def test_store_keystore_copies_to_plugin_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source_dir = Path(tmp) / "node"
+            source_dir.mkdir()
+            source = source_dir / ADDR[2:]
+            source.write_text(json.dumps(keystore.encrypt_keystore(PK, PASSWORD, n=2**14)))
+            data = Path(tmp) / "data"
+            with patch.dict(os.environ, {"THETA_PLUGIN_DATA_DIR": str(data)}), patch.object(
+                keystore, "_restrict_to_current_user"
+            ):
+                result = keystore.store_keystore(source)
+                self.assertTrue(result["stored"])
+                stored = Path(result["path"])
+                self.assertTrue(stored.is_file())
+                self.assertEqual(stored.parent, keystore.stored_dir())
+                self.assertEqual(keystore.keystore_address(stored), ADDR)
+
+    def test_vault_password_roundtrip(self):
+        class Meta:
+            def __init__(self, record):
+                self.id = record["id"]
+                self._record = record
+
+            def to_dict(self):
+                return dict(self._record)
+
+        class Vault:
+            def __init__(self):
+                self.items = []
+
+            def list_items(self):
+                return [Meta(item["meta"]) for item in self.items]
+
+            def add_item(self, kind, label, secret, origin=None):
+                meta = {
+                    "id": "vault_1",
+                    "kind": kind,
+                    "label": label,
+                    "origin": origin,
+                    "identifier": secret["identifier"],
+                }
+                self.items.append({"meta": meta, "secret": {"password": secret["password"]}})
+                return Meta(meta)
+
+            def update_item(self, item_id, label=None, origin=None, secret=None):
+                self.items[0]["secret"]["password"] = secret["password"]
+                return Meta(self.items[0]["meta"])
+
+            def resolve_secret(self, item_id):
+                return dict(self.items[0]["secret"])
+
+            def remove_item(self, item_id):
+                self.items.clear()
+                return True
+
+        vault = Vault()
+        with patch.object(keystore, "_vault_store", return_value=vault):
+            saved = keystore.vault_save_password(ADDR, PASSWORD)
+            self.assertTrue(saved["saved"])
+            self.assertTrue(keystore.vault_has_password(ADDR))
+            self.assertTrue(keystore.vault_status(ADDR)["unlocked"])
+            self.assertEqual(keystore.vault_get_password(ADDR), PASSWORD)
+            # second save updates the existing item instead of duplicating
+            again = keystore.vault_save_password(ADDR, "newpassword123")
+            self.assertTrue(again["updated"])
+            self.assertEqual(len(vault.items), 1)
+            self.assertTrue(keystore.vault_forget_password(ADDR))
+            self.assertFalse(keystore.vault_status(ADDR)["unlocked"])
+
 
 if __name__ == "__main__":
     unittest.main()

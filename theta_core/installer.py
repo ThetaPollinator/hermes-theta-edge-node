@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -30,6 +31,14 @@ S3_PATH_PREFIX = "/assets.thetatoken.org/"
 EXE_NAME = "Theta Edge Node.exe"
 INSTALLER_NAME = "ThetaEdgeNodeSetup.exe"
 SIGNATURE_SCRIPT = "verify_signature.ps1"
+PROGRESS_FILE = "install-progress.json"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE_NAME = "ThetaEdgeNode"
+# Fallback discovery: the 5.2.26 installer unpacks under
+# %LOCALAPPDATA%\Programs\theta-pgn and writes no InstallLocation value, so
+# fixed candidate paths alone miss it.
+PROGRAMS_SUBPATH = Path("Programs")
+PROGRAMS_SCAN_DEPTH = 1
 
 # Catalog bumps update this table. A build that is not pinned here is refused,
 # so /node/update can only install a reviewed Theta release.
@@ -59,21 +68,115 @@ def progress() -> dict[str, Any]:
         return dict(_PROGRESS)
 
 
+def _progress_path() -> Path:
+    return state.data_dir() / PROGRESS_FILE
+
+
+def _persist_progress() -> None:
+    try:
+        with _LOCK:
+            snapshot = dict(_PROGRESS)
+        path = _progress_path()
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(snapshot, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(temporary, path)
+    except Exception:
+        # Progress is a UI convenience; never let a locked data dir break an install.
+        pass
+
+
 def _set(**values: Any) -> None:
     with _LOCK:
         _PROGRESS.update(values)
+    _persist_progress()
+
+
+def _restore_progress() -> None:
+    """Pick up the last install phase after a Hermes restart.
+
+    An interrupted install resolves against the disk: if the exe is there the
+    install finished; if not, the pane offers Recheck and Retry.
+    """
+    try:
+        stored = json.loads(_progress_path().read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(stored, dict):
+        return
+    with _LOCK:
+        for key in _PROGRESS:
+            if key in stored:
+                _PROGRESS[key] = stored[key]
+    phase = stored.get("phase")
+    if phase in {"downloading", "verifying", "installing"}:
+        exe = find_exe()
+        if exe:
+            _set(phase="done", installed_path=str(exe), error="")
+        else:
+            _set(
+                phase="manual",
+                error="The install was interrupted when Hermes closed. If the installer window is open, finish it, then press Recheck install.",
+            )
+
+
+def _programs_dirs() -> list[Path]:
+    """Application folders the Theta installer has been seen to use.
+
+    The 5.2.26 installer unpacks into a short random-looking folder under
+    ``%LOCALAPPDATA%\\Programs`` (``theta-pgn`` on this machine) and registers
+    no InstallLocation, so scan one level under Programs for the exe.
+    """
+    roots = []
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    program_files_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    for parent in (local / PROGRAMS_SUBPATH, program_files, program_files_x86):
+        if not str(parent) or not parent.is_dir():
+            continue
+        roots.append(parent)
+    found: list[Path] = []
+    for root in roots:
+        try:
+            children = sorted((entry for entry in root.iterdir() if entry.is_dir()), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith(("WindowsApps", "Microsoft", "Common")):
+                continue
+            candidate = child / EXE_NAME
+            if candidate.is_file():
+                found.append(candidate)
+    return found
 
 
 def _candidate_paths() -> list[Path]:
     local = Path(os.environ.get("LOCALAPPDATA", ""))
     program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
     user = Path(os.environ.get("USERPROFILE", ""))
-    return [
+    fixed = [
         local / "Programs" / "Theta Edge Node" / EXE_NAME,
         local / "Programs" / "theta-edge-node" / EXE_NAME,
+        local / "Programs" / "theta-pgn" / EXE_NAME,
         program_files / "Theta Edge Node" / EXE_NAME,
         user / "AppData" / "Local" / "Programs" / "Theta Edge Node" / EXE_NAME,
     ]
+    return [*fixed, *_programs_dirs()]
+
+
+def _exe_from_registry_string(value: str) -> Path | None:
+    """Resolve an exe path from InstallLocation, DisplayIcon or UninstallString."""
+    if not value:
+        return None
+    text = str(value).strip()
+    # DisplayIcon is often "C:\path\Theta Edge Node.exe,0"; UninstallString is quoted.
+    match = re.search(r'([A-Za-z]:\\[^",]+?\.exe)', text, re.IGNORECASE)
+    if match:
+        candidate = Path(match.group(1))
+        return candidate
+    if text.startswith('"') and '"' in text[1:]:
+        candidate = Path(text[1 : text.index('"', 1)])
+        return candidate
+    return None
 
 
 def _registry_paths() -> list[Path]:
@@ -85,21 +188,35 @@ def _registry_paths() -> list[Path]:
     roots = [
         (winreg.HKEY_CURRENT_USER, winreg.KEY_READ),
         (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg.KEY_WOW64_32KEY),
     ]
     for root, flags in roots:
         try:
             base = winreg.OpenKey(root, r"Software\Microsoft\Windows\CurrentVersion\Uninstall", 0, flags)
         except OSError:
             continue
-        for index in range(winreg.QueryInfoKey(base)[0]):
+        try:
+            count = winreg.QueryInfoKey(base)[0]
+        except OSError:
+            continue
+        for index in range(count):
             try:
                 subkey = winreg.OpenKey(base, winreg.EnumKey(base, index))
                 display = str(winreg.QueryValueEx(subkey, "DisplayName")[0])
                 if "theta" not in display.lower() or "edge node" not in display.lower():
                     continue
-                location = str(winreg.QueryValueEx(subkey, "InstallLocation")[0])
-                if location:
-                    found.append(Path(location) / EXE_NAME)
+                for name in ("InstallLocation", "DisplayIcon", "UninstallString"):
+                    try:
+                        raw = str(winreg.QueryValueEx(subkey, name)[0])
+                    except OSError:
+                        continue
+                    resolved = _exe_from_registry_string(raw)
+                    if resolved is None and raw:
+                        resolved = Path(raw) / EXE_NAME
+                    if resolved is not None and resolved.name.lower() == EXE_NAME.lower():
+                        found.append(resolved)
+                        if resolved.is_file():
+                            return found
             except OSError:
                 continue
     return found
@@ -119,6 +236,33 @@ def find_exe(override: str = "") -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def rescan() -> Path | None:
+    """Scan the box for an installed Theta Edge Node and remember its path.
+
+    Called after a silent install and from the pane's Recheck button, so a
+    completed install is picked up without restarting Hermes. A stale
+    edge_node_path override is cleared when the scan finds the exe somewhere
+    else (the app moves between Theta builds).
+    """
+    settings = state.load_settings()
+    override = str(settings.get("edge_node_path") or "")
+    exe = find_exe(override)
+    if exe is None and override:
+        exe = find_exe("")
+    if exe is not None and str(exe) != override:
+        state.save_settings({"edge_node_path": str(exe)})
+    return exe
+
+
+def confirm_installed(exe: Path) -> None:
+    """Record a discovered install: remember the path and mark progress done."""
+    path = Path(exe)
+    if not valid_override_path(str(path)):
+        raise ValueError(f"not a Theta Edge Node executable: {path}")
+    state.save_settings({"edge_node_path": str(path)})
+    _set(phase="done", installed_path=str(path), error="", path=_PROGRESS.get("path", ""))
 
 
 def keystore_path() -> Path | None:
@@ -294,15 +438,30 @@ def download_and_install() -> None:
             text=True,
             timeout=900,
         )
+        # The NSIS installer can exit before its unpacked files settle (and
+        # some builds spawn a helper that finishes a few seconds later), so
+        # poll the discovery scan briefly instead of checking once.
         exe = find_exe(state.load_settings().get("edge_node_path", ""))
+        deadline = time.time() + 60
+        while exe is None and time.time() < deadline:
+            time.sleep(2)
+            exe = find_exe("")
         if exe:
-            _set(phase="done", installed_path=str(exe))
+            state.save_settings({"edge_node_path": str(exe)})
+            _set(phase="done", installed_path=str(exe), error="")
         else:
-            os.startfile(str(destination))  # type: ignore[attr-defined]
             _set(
                 phase="manual",
-                error="Silent install did not finish; the installer is open for a manual click-through.",
+                error=(
+                    "Silent install finished but Theta Edge Node was not found. "
+                    "Finish the installer window if it is open, then press Recheck install. "
+                    "If it still is not found, restart Hermes so the plugin rescans the machine."
+                ),
             )
+            try:
+                os.startfile(str(destination))  # type: ignore[attr-defined]
+            except OSError:
+                pass
     except Exception as exc:  # noqa: BLE001 - surfaced in the pane
         _set(phase="failed", error=str(exc))
 
@@ -320,6 +479,8 @@ def logs_dir() -> Path | None:
         appdata / "Theta Edge Node" / "logs",
         local / "Theta Edge Node" / "logs",
         profile / ".edgelauncher" / "logs",
+        # The 5.2.26 app writes its main log straight into Roaming\Theta Edge Node\log.log.
+        appdata / "Theta Edge Node",
     ]
     for candidate in candidates:
         if candidate.is_dir():
@@ -337,14 +498,36 @@ def _tail(path: Path, lines: int) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _main_log_file() -> Path | None:
+    """The 5.2.26 app's own log.log, when present (the launcher/edgecore RPC logs
+    are not written to a logs/ folder on this build)."""
+    if os.environ.get("THETA_LOGS_DIR"):
+        return None
+    appdata = Path(os.environ.get("APPDATA", ""))
+    for candidate in (
+        appdata / "Theta Edge Node" / "log.log",
+        appdata / "Theta Edge Node" / "ThetaEdgeNode" / "logs" / "launcher.log",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def read_logs(lines: int = 200) -> dict[str, Any]:
+    main = _main_log_file()
+    if main is not None:
+        text = _tail(main, lines)
+        return {"path": str(main), "lines": text.splitlines()[-max(1, min(lines, 1000)):]}
     directory = logs_dir()
     if not directory:
         return {"path": "", "lines": []}
     files = [
         path
         for path in directory.rglob("*")
-        if path.is_file() and path.suffix.lower() in {".log", ".txt"}
+        if path.is_file()
+        and path.suffix.lower() in {".log", ".txt"}
+        and "Local Storage" not in path.parts
+        and "Session Storage" not in path.parts
     ]
     if not files:
         return {"path": str(directory), "lines": []}
@@ -355,3 +538,56 @@ def read_logs(lines: int = 200) -> dict[str, Any]:
 
 def downloads_dir() -> Path:
     return keystore.downloads_dir()
+
+
+def startup_registered_value() -> str:
+    """The HKCU Run entry for the node, if any ('ThetaEdgeNode')."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as key:
+            value, _kind = winreg.QueryValueEx(key, RUN_VALUE_NAME)
+            return str(value or "")
+    except OSError:
+        return ""
+
+
+def start_on_login_enabled() -> bool:
+    return bool(startup_registered_value())
+
+
+def set_start_on_login(enabled: bool, exe: Path | None = None) -> dict[str, Any]:
+    """Add or remove the Windows login start entry (HKCU ...\\Run\\ThetaEdgeNode).
+
+    Only the exact 'Theta Edge Node.exe' path is ever written. Returns
+    {'ok': bool, 'enabled': bool, 'error': str}.
+    """
+    if not enabled:
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                try:
+                    winreg.DeleteValue(key, RUN_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        except OSError as exc:
+            return {"ok": False, "enabled": start_on_login_enabled(), "error": str(exc)}
+        return {"ok": True, "enabled": False, "error": ""}
+    target = exe if exe is not None else rescan()
+    if target is None or not valid_override_path(str(target)):
+        return {"ok": False, "enabled": start_on_login_enabled(), "error": "Theta Edge Node is not installed"}
+    try:
+        import winreg
+
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, f'"{target}"')
+    except OSError as exc:
+        return {"ok": False, "enabled": start_on_login_enabled(), "error": str(exc)}
+    return {"ok": True, "enabled": start_on_login_enabled(), "error": ""}
+
+
+try:
+    _restore_progress()
+except Exception:
+    pass

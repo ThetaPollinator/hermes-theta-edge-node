@@ -199,6 +199,75 @@ class InstallerTests(unittest.TestCase):
     def test_progress_starts_idle(self):
         self.assertIn("phase", installer.progress())
 
+    def test_programs_scan_finds_theta_pgn_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / "Local"
+            exe = local / "Programs" / "theta-pgn" / installer.EXE_NAME
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"stub")
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(local), "THETA_PLUGIN_DATA_DIR": tmp}):
+                paths = installer._programs_dirs()
+            self.assertIn(exe, paths)
+
+    def test_find_exe_discovers_nonstandard_install_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp)
+            exe = local / "Programs" / "theta-pgn" / installer.EXE_NAME
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"stub")
+            with patch.dict(
+                os.environ, {"LOCALAPPDATA": str(local), "THETA_PLUGIN_DATA_DIR": tmp}, clear=False
+            ), patch.object(installer, "_registry_paths", return_value=[]):
+                self.assertEqual(installer.find_exe(""), exe)
+
+    def test_registry_string_parsing(self):
+        display_icon = r"C:\Users\x\AppData\Local\Programs\theta-pgn\Theta Edge Node.exe,0"
+        uninstall = r'"C:\Users\x\AppData\Local\Programs\theta-pgn\Uninstall Theta Edge Node.exe" /currentuser'
+        self.assertEqual(
+            installer._exe_from_registry_string(display_icon),
+            Path(r"C:\Users\x\AppData\Local\Programs\theta-pgn\Theta Edge Node.exe"),
+        )
+        self.assertEqual(
+            installer._exe_from_registry_string(uninstall),
+            Path(r"C:\Users\x\AppData\Local\Programs\theta-pgn\Uninstall Theta Edge Node.exe"),
+        )
+        self.assertIsNone(installer._exe_from_registry_string(""))
+
+    def test_rescan_remembers_install_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / installer.EXE_NAME
+            exe.write_bytes(b"stub")
+            data = Path(tmp) / "data"
+            with patch.dict(os.environ, {"THETA_PLUGIN_DATA_DIR": str(data)}), patch.object(
+                installer, "_candidate_paths", return_value=[exe]
+            ), patch.object(installer, "_registry_paths", return_value=[]):
+                found = installer.rescan()
+                self.assertEqual(found, exe)
+                self.assertEqual(
+                    installer.state.load_settings()["edge_node_path"], str(exe)
+                )
+
+    def test_confirm_installed_marks_progress_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / installer.EXE_NAME
+            exe.write_bytes(b"stub")
+            data = Path(tmp) / "data"
+            with patch.dict(os.environ, {"THETA_PLUGIN_DATA_DIR": str(data)}):
+                installer.confirm_installed(exe)
+                progress = installer.progress()
+                saved = installer.state.load_settings()
+            self.assertEqual(progress["phase"], "done")
+            self.assertEqual(progress["installed_path"], str(exe))
+            self.assertEqual(saved["edge_node_path"], str(exe))
+
+    def test_confirm_installed_rejects_other_exe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "cmd.exe"
+            bad.write_bytes(b"stub")
+            with patch.dict(os.environ, {"THETA_PLUGIN_DATA_DIR": tmp}):
+                with self.assertRaises(ValueError):
+                    installer.confirm_installed(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

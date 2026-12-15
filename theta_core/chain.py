@@ -11,6 +11,7 @@ from typing import Any
 ETH_RPC = "https://eth-rpc-api.thetatoken.org/rpc"
 PRICE_URL = "https://api.coingecko.com/api/v3/simple/price?ids=theta-fuel&vs_currencies=usd"
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+USER_AGENT = "hermes-theta-edge-node/0.4"
 _CACHE: dict[str, Any] = {"at": 0.0, "usd": None}
 
 
@@ -18,14 +19,15 @@ def _post(url: str, payload: dict[str, Any], timeout: float = 8.0) -> dict[str, 
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
 def _price_json() -> dict[str, Any]:
-    with urllib.request.urlopen(PRICE_URL, timeout=8.0) as response:
+    request = urllib.request.Request(PRICE_URL, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=8.0) as response:
         return json.loads(response.read().decode("utf-8"))
 
 

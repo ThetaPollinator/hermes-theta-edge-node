@@ -1,6 +1,6 @@
 name: theta-edge-node
-version: "0.3.0"
-description: "Run and monitor a Theta Edge Node from Hermes Desktop: install, launch, stop, track rewards and node-wallet value, and export the node wallet locally."
+version: "0.4.0"
+description: "Theta Edge Node control room for Hermes Desktop: verified install and rescan, uptime supervision, startup at login, wallet vault login, TEC TFUEL auto-sweep and agent tools."
 author: "Lee P. Mannion"
 manifest_version: 2
 api_version: 1
@@ -8,10 +8,12 @@ kind: standalone
 license: MIT
 homepage: "https://github.com/ThetaPollinator/hermes-theta-edge-node"
 tags: [theta, edgecloud, node, wallet, desktop, windows]
-requires_hermes: ">=0.21.5"
+requires_hermes: ">=1.0.0"
 provides_tools:
   - theta_node_status
   - theta_wallet_address
+  - theta_node_control
+  - theta_wallet_send
+  - theta_tec_sweep
 provides_hooks: []
-provides_middleware: []
 requires_env: []

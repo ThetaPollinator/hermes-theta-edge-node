@@ -10,6 +10,9 @@ const jsxStub = join(here, 'jsx-stub.mjs')
 
 writeFileSync(sdkStub, `
 export const host = { request: async () => ({}), notify: () => {}, navigate: () => {} }
+export const ROUTES_AREA = 'routes'
+export const SIDEBAR_NAV_AREA = 'sidebar.nav'
+export const PALETTE_AREA = 'palette'
 export const useQuery = () => ({ data: undefined, isLoading: false, error: null })
 export const useMutation = () => ({ mutate: () => {}, isLoading: false, isPending: false, error: null, data: null })
 export const useQueryClient = () => ({ invalidateQueries: () => {} })
@@ -39,10 +42,20 @@ const contributions = []
 plugin.register({
   register: contribution => contributions.push(contribution),
   os: {},
-  rest: async () => ({})
+  rest: async () => ({}),
+  navigate: () => {}
 })
-if (contributions.length !== 2) throw new Error('expected pane + chip')
-if (contributions[0].data.placement !== 'left') throw new Error('pane is not on the left')
-if (contributions[0].data.width !== '360px') throw new Error('pane width mismatch')
-if (contributions[0].title !== 'Theta') throw new Error('pane title mismatch')
-console.log('desktop plugin loads: pane=' + contributions[0].id + ' chip=' + contributions[1].id)
+const byId = Object.fromEntries(contributions.map(c => [c.id, c]))
+if (!byId['theta-page']) throw new Error('missing routes page')
+if (byId['theta-page'].area !== 'routes') throw new Error('page is not in the routes area')
+if (byId['theta-page'].data.path !== '/theta-edge-node') throw new Error('page path mismatch')
+if (typeof byId['theta-page'].render !== 'function') throw new Error('page missing render')
+if (!byId['theta-nav']) throw new Error('missing sidebar nav row')
+if (byId['theta-nav'].area !== 'sidebar.nav') throw new Error('nav row is not in sidebar.nav')
+if (byId['theta-nav'].data.label !== 'Theta Edge Node') throw new Error('nav label mismatch')
+if (byId['theta-nav'].data.path !== '/theta-edge-node') throw new Error('nav path mismatch')
+if (!byId['theta-palette'] || byId['theta-palette'].area !== 'palette') throw new Error('missing palette command')
+if (!byId['chip'] || byId['chip'].area !== 'statusBar.right') throw new Error('missing statusbar chip')
+if (contributions.some(c => c.area === 'panes')) throw new Error('legacy left pane registration is still present')
+if (contributions.length !== 4) throw new Error('expected page + nav + palette + chip, got ' + contributions.length)
+console.log('desktop plugin loads: page=' + byId['theta-page'].id + ' nav=' + byId['theta-nav'].id + ' chip=' + byId['chip'].id)

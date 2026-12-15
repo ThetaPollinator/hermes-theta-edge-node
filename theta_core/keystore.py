@@ -46,21 +46,67 @@ def private_key_to_address(private_key: bytes) -> str:
     return "0x" + digest[-20:].hex()
 
 
+def _keystore_candidates() -> list[Path]:
+    appdata = Path(os.environ.get("APPDATA", ""))
+    profile = Path(os.environ.get("USERPROFILE", ""))
+    return [
+        # 5.2.x Windows app: edgecore/mainnet/key/encrypted/<address> (no .json suffix)
+        appdata / "Theta Edge Node" / "ThetaEdgeNode" / "edgecore" / "mainnet" / "key" / "encrypted",
+        appdata / "Theta Edge Node" / "ThetaEdgeNode" / "edgecore" / "key" / "encrypted",
+        appdata / "Theta Edge Node" / "ThetaEdgeNode" / "edgeencoder" / "key" / "encrypted",
+        appdata / "Theta Edge Node" / "edgecore" / "key" / "encrypted",
+        profile / ".edgelauncher" / "edgecore" / "key" / "encrypted",
+    ]
+
+
 def keystore_dir() -> Path:
     override = os.environ.get("THETA_KEYSTORE_DIR")
     if override:
         return Path(override)
-    appdata = Path(os.environ.get("APPDATA", ""))
-    profile = Path(os.environ.get("USERPROFILE", ""))
-    candidates = [
-        appdata / "Theta Edge Node" / "ThetaEdgeNode" / "edgecore" / "key" / "encrypted",
-        appdata / "Theta Edge Node" / "edgecore" / "key" / "encrypted",
-        profile / ".edgelauncher" / "edgecore" / "key" / "encrypted",
-    ]
+    candidates = _keystore_candidates()
+    for candidate in candidates:
+        if candidate.is_dir() and any(_looks_like_keystore(entry) for entry in _iter_files(candidate)):
+            return candidate
     for candidate in candidates:
         if candidate.is_dir():
             return candidate
     return candidates[0]
+
+
+def _iter_files(directory: Path):
+    try:
+        return [entry for entry in directory.iterdir() if entry.is_file() and entry.stat().st_size <= 5_000_000]
+    except OSError:
+        return []
+
+
+def _looks_like_keystore(path: Path) -> bool:
+    try:
+        read_keystore(path)
+        return True
+    except (OSError, KeystoreError):
+        return False
+
+
+def stored_dir() -> Path:
+    """Plugin-owned copy of the keystore, under plugin-data/theta-edge-node/keystore."""
+    from . import state
+
+    return state.data_dir() / "keystore"
+
+
+def _search_dirs() -> list[Path]:
+    override = os.environ.get("THETA_KEYSTORE_DIR")
+    if override:
+        return [Path(override)]
+    dirs: list[Path] = []
+    for candidate in _keystore_candidates():
+        if candidate.is_dir() and candidate not in dirs:
+            dirs.append(candidate)
+    stored = stored_dir()
+    if stored.is_dir():
+        dirs.append(stored)
+    return dirs
 
 
 def _normalize_address(value: str) -> str:
@@ -99,21 +145,32 @@ def keystore_address(path: Path) -> str:
 
 
 def latest_keystore() -> Path | None:
-    directory = keystore_dir()
-    if not directory.is_dir():
-        return None
-    candidates: list[Path] = []
-    for entry in directory.iterdir():
-        try:
-            if not entry.is_file() or entry.stat().st_size > 5_000_000:
+    # Priority: the live edgecore mainnet dir, then the plugin's stored backup,
+    # then the other copies the app writes (edgeencoder/edgerenderer share the
+    # same wallet). Within one directory the newest file wins.
+    override = os.environ.get("THETA_KEYSTORE_DIR")
+    if override:
+        priority = {Path(override): 0}
+    else:
+        priority = {}
+        node_dirs = [p for p in _keystore_candidates() if p.is_dir()]
+        for index, directory in enumerate(node_dirs):
+            priority[directory] = index
+        priority[stored_dir()] = len(node_dirs) + 1
+    candidates: list[tuple[int, float, Path]] = []
+    for directory in _search_dirs():
+        rank = priority.get(directory, 99)
+        for entry in _iter_files(directory):
+            try:
+                read_keystore(entry)
+                candidates.append((rank, entry.stat().st_mtime, entry))
+            except (OSError, KeystoreError):
                 continue
-            read_keystore(entry)
-            candidates.append(entry)
-        except (OSError, KeystoreError):
-            continue
     if not candidates:
         return None
-    return max(candidates, key=lambda path: path.stat().st_mtime)
+    # Lowest rank first, newest within rank.
+    best = min(candidates, key=lambda row: (row[0], -row[1]))
+    return best[2]
 
 
 def decrypt_keystore(blob: dict[str, Any], password: str) -> bytes:
@@ -228,3 +285,157 @@ def scan_downloads(max_age_days: int = 7) -> dict[str, Any] | None:
         return None
     modified, path, address = max(candidates, key=lambda row: row[0])
     return {"path": str(path), "address": address, "modified": int(modified)}
+
+
+# ---------------------------------------------------------------------------
+# Keystore backup and Hermes credential-vault storage
+# ---------------------------------------------------------------------------
+
+VAULT_ORIGIN = "https://theta-edge-node.local"
+
+
+def _restrict_to_current_user(directory: Path) -> None:
+    """Best-effort: strip inherited ACLs on the stored keystore folder (Windows)."""
+    if os.name != "nt":
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+        return
+    user = os.environ.get("USERNAME", "")
+    if not user:
+        return
+    try:
+        import subprocess
+
+        subprocess.run(
+            ["icacls", str(directory), "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception:
+        pass
+
+
+def store_keystore(source: Path | None = None) -> dict[str, Any]:
+    """Copy the node's keystore into plugin data with a user-only ACL.
+
+    The copy is the plugin's own backup: it keeps wallet access working if the
+    node app is reinstalled or moved, and it is the only keystore the plugin
+    decrypts once stored. Never logs or returns key material.
+    """
+    src = source or latest_keystore()
+    if src is None:
+        raise KeystoreError("no Edge Node keystore found")
+    blob = read_keystore(src)
+    address = keystore_address(src)
+    target_dir = stored_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{address}.json"
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_text(json.dumps(blob, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(temporary, target)
+    _restrict_to_current_user(target_dir)
+    return {"stored": True, "address": address, "path": str(target), "source": str(src)}
+
+
+def stored_keystore() -> Path | None:
+    for entry in _iter_files(stored_dir()):
+        if _looks_like_keystore(entry):
+            return entry
+    return None
+
+
+def _vault_store():
+    try:
+        from agent.vault_store import get_vault_store
+    except Exception as exc:  # noqa: BLE001 - outside Hermes or vault unavailable
+        raise KeystoreError("Hermes credential vault is unavailable") from exc
+    return get_vault_store()
+
+
+def _vault_item(store, address: str) -> dict[str, Any] | None:
+    target = address.strip().lower()
+    if not target:
+        return None
+    try:
+        items = store.list_items()
+    except Exception:
+        return None
+    for meta in items:
+        try:
+            data = meta.to_dict() if hasattr(meta, "to_dict") else dict(meta)
+        except Exception:
+            continue
+        if (
+            str(data.get("kind") or "") == "login"
+            and str(data.get("origin") or "").rstrip("/").lower() == VAULT_ORIGIN
+            and str(data.get("identifier") or "").strip().lower() == target
+        ):
+            return data
+    return None
+
+
+def vault_has_password(address: str) -> bool:
+    try:
+        store = _vault_store()
+    except KeystoreError:
+        return False
+    return _vault_item(store, address) is not None
+
+
+def vault_save_password(address: str, password: str) -> dict[str, Any]:
+    """Save the node-wallet password as a login item in the Hermes vault.
+
+    The vault encrypts the password at rest with the local vault key; it is
+    never written to plugin-data, settings or logs.
+    """
+    if not password:
+        raise KeystoreError("password is required")
+    address = _normalize_address(address)
+    store = _vault_store()
+    existing = _vault_item(store, address)
+    label = f"Theta Edge Node wallet {address[:6]}…{address[-4:]}"
+    secret = {"identifier_type": "username", "identifier": address, "password": password}
+    if existing:
+        store.update_item(str(existing["id"]), label=label, origin=VAULT_ORIGIN, secret=secret)
+        return {"saved": True, "updated": True, "item_id": existing["id"]}
+    meta = store.add_item(kind="login", label=label, secret=secret, origin=VAULT_ORIGIN)
+    item_id = meta.id if hasattr(meta, "id") else str(meta.to_dict().get("id") or "")
+    return {"saved": True, "updated": False, "item_id": item_id}
+
+
+def vault_get_password(address: str) -> str:
+    store = _vault_store()
+    item = _vault_item(store, address)
+    if not item:
+        raise KeystoreError("no saved wallet password in the Hermes vault")
+    secret = store.resolve_secret(str(item["id"]))
+    password = str(secret.get("password") or "")
+    if not password:
+        raise KeystoreError("saved wallet password is empty")
+    return password
+
+
+def vault_forget_password(address: str) -> bool:
+    store = _vault_store()
+    item = _vault_item(store, address)
+    if not item:
+        return False
+    return bool(store.remove_item(str(item["id"])))
+
+
+def vault_status(address: str) -> dict[str, Any]:
+    """Metadata only: whether the Hermes vault holds this wallet's login."""
+    try:
+        store = _vault_store()
+    except KeystoreError as exc:
+        return {"unlocked": False, "available": False, "error": str(exc)}
+    item = _vault_item(store, address) if address else None
+    return {
+        "unlocked": item is not None,
+        "available": True,
+        "item_id": (item or {}).get("id", ""),
+        "label": (item or {}).get("label", ""),
+    }
