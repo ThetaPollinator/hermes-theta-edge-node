@@ -6,6 +6,14 @@ from . import schemas, tools
 
 
 def register(ctx) -> None:
+    # Start the uptime supervisor with Hermes so Keep running / Resume on
+    # Hermes launch act at launch, not only when the Theta page is opened.
+    try:
+        from .theta_core import service
+
+        service.ensure_started()
+    except Exception:
+        pass
     ctx.register_tool(
         name="theta_node_status",
         toolset="theta_edge_node",
@@ -36,3 +44,4 @@ def register(ctx) -> None:
         schema=schemas.THETA_TEC_SWEEP,
         handler=tools.theta_tec_sweep,
     )
+

@@ -417,6 +417,15 @@ function NodeTab({ settings, status, patchSettings, service }) {
   const [openLogs, setOpenLogs] = useState(false)
   const [confirmReinstall, setConfirmReinstall] = useState(false)
   const [diagMessage, setDiagMessage] = useState('')
+  const [walletPassword, setWalletPassword] = useState('')
+  const unlockWallet = useMutation({
+    mutationFn: () => api('/wallet/unlock', { method: 'POST', body: { password: walletPassword } }),
+    onSuccess: () => {
+      setWalletPassword('')
+      queryClient.invalidateQueries({ queryKey: ['theta', 'wallet'] })
+      queryClient.invalidateQueries({ queryKey: ['theta', 'status'] })
+    }
+  })
   const logs = useQuery({
     queryKey: ['theta', 'logs'],
     queryFn: () => api('/node/logs?lines=200'),
@@ -471,9 +480,15 @@ function NodeTab({ settings, status, patchSettings, service }) {
   const runtime = data.runtime || {}
   const busy = launch.isLoading || launch.isPending || stop.isLoading || stop.isPending
   const keepAlive = Boolean(settings && settings.keep_alive)
-  const startOnLogin = Boolean(settings && settings.start_on_login)
-  const autoLaunch = Boolean(settings && settings.auto_launch)
   const startupValue = data.startup_value || ''
+  const startOnLogin = Boolean(startupValue) || Boolean(settings && settings.start_on_login)
+  const autoLaunch = Boolean(settings && settings.auto_launch)
+  const syncedText =
+    data.synced === null || data.synced === undefined
+      ? '—'
+      : data.synced
+        ? 'yes' + (data.sync_lag_blocks === null || data.sync_lag_blocks === undefined ? '' : ' · lag ' + data.sync_lag_blocks + ' blocks')
+        : 'no' + (data.sync_lag_blocks === null || data.sync_lag_blocks === undefined ? '' : ' · lag ' + data.sync_lag_blocks + ' blocks')
 
   return jsxs('div', {
     children: [
@@ -487,15 +502,44 @@ function NodeTab({ settings, status, patchSettings, service }) {
                 children: [
                   jsx(Dot, { ok: Boolean(data.running), warn: Boolean(data.process_running) && !data.running }),
                   jsx('span', { style: { fontWeight: 700 }, children: data.running ? 'Node running' : data.process_running ? 'Process up, RPC offline' : 'Node offline' }),
-                  data.version ? jsx('span', { style: S.pill, children: 'v' + data.version }) : null
+                  data.version ? jsx('span', { style: S.pill, children: 'v' + (data.app_version || data.version) }) : null
                 ]
               }),
               jsx(Row, { label: 'Holder', value: data.holder_address || '—', mono: true }),
-              jsx(Row, { label: 'Synced', value: data.synced === null || data.synced === undefined ? '—' : data.synced ? 'yes' : 'no' }),
+              jsx(Row, { label: 'Synced', value: syncedText }),
               jsx(Row, { label: 'Peers', value: data.peers === null || data.peers === undefined ? '—' : data.peers }),
+              data.block_height
+                ? jsx(Row, { label: 'Block height', value: String(data.block_height) + (data.chain_height ? ' / ' + data.chain_height : '') })
+                : null,
               jsx(Row, { label: 'Executable', value: data.exe_path || '—', mono: true }),
               jsx(Row, { label: 'Keystore', value: data.keystore_path || 'not found', mono: true }),
+              data.core_version ? jsx(Row, { label: 'Core build', value: data.core_version }) : null,
               data.error ? jsx('div', { style: S.error, children: data.error }) : null
+            ]
+          })
+        : null,
+      data.installed && data.wallet_address && !data.wallet_unlocked
+        ? jsxs('div', {
+            style: S.card,
+            children: [
+              jsx('div', { style: S.label, children: 'Node wallet locked' }),
+              jsx('div', { style: S.mono, children: data.wallet_address }),
+              jsx('div', { style: { ...S.small, marginTop: '4px' }, children: 'The keystore is found and backed up to plugin data. Enter the node wallet password once so Hermes can store it encrypted in the credential vault and unlock balance, sweeps and agent tools.' }),
+              jsx('input', {
+                style: { ...S.input, marginTop: '8px' },
+                type: 'password',
+                placeholder: 'Node wallet password',
+                value: walletPassword,
+                onChange: event => setWalletPassword(event.target.value)
+              }),
+              jsx('button', {
+                type: 'button',
+                style: S.primary,
+                disabled: !walletPassword || unlockWallet.isLoading || unlockWallet.isPending,
+                onClick: () => unlockWallet.mutate(),
+                children: unlockWallet.isLoading || unlockWallet.isPending ? 'Verifying…' : 'Unlock & save in Hermes vault'
+              }),
+              unlockWallet.error ? jsx('div', { style: S.error, children: unlockWallet.error.message }) : null
             ]
           })
         : null,
@@ -506,17 +550,19 @@ function NodeTab({ settings, status, patchSettings, service }) {
               jsx('div', { style: S.label, children: 'Rewards' }),
               jsxs('div', { style: { display: 'flex', gap: '16px', marginTop: '2px' }, children: [
                 jsxs('div', { children: [
-                  jsx('div', { style: S.label, children: 'Pending' }),
-                  jsx('div', { style: S.value, children: num(rewards.pending_tfuel, 2) }),
+                  jsx('div', { style: S.label, children: 'Pending balance' }),
+                  jsx('div', { style: S.value, children: num(rewards.pending_tfuel, 4) }),
                   jsx('div', { style: S.small, children: 'TFUEL' })
                 ] }),
                 jsxs('div', { children: [
-                  jsx('div', { style: S.label, children: 'Paid' }),
-                  jsx('div', { style: S.value, children: num(rewards.paid_tfuel, 2) }),
+                  jsx('div', { style: S.label, children: 'Recent jobs' }),
+                  jsx('div', { style: S.value, children: num(rewards.recent_tfuel, 4) }),
                   jsx('div', { style: S.small, children: 'TFUEL' })
                 ] })
               ] }),
               jsx('div', { style: { marginTop: '6px' }, children: jsx(Sparkline, { data: rewards.daily }) }),
+              jsx(Row, { label: 'Encoder pending', value: num(rewards.encoder_pending_tfuel, 4) + ' TFUEL' }),
+              jsx(Row, { label: 'Paid', value: num(rewards.paid_tfuel, 4) + ' TFUEL' }),
               jsx(Row, { label: 'Jobs seen', value: rewards.jobs === undefined ? '—' : rewards.jobs }),
               data.rewards_error
                 ? jsx('div', { style: S.warning, children: 'Rewards RPC unavailable: ' + data.rewards_error })
@@ -604,10 +650,14 @@ function NodeTab({ settings, status, patchSettings, service }) {
           }),
           patchSettings.error ? jsx('div', { style: S.error, children: patchSettings.error.message }) : null,
           startupValue ? jsx(Row, { label: 'Windows startup entry', value: startupValue, mono: true }) : null,
+          data.paused ? jsx('div', { style: S.warning, children: 'Node stopped by you. Uptime and resume are paused until you launch it again or restart Hermes.' }) : null,
+          runtime.supervisor
+            ? jsx(Row, { label: 'Supervisor last check', value: runtime.supervisor.at || '' })
+            : null,
           runtime.last_service
             ? jsx(Row, {
                 label: 'Last service event',
-                value: (runtime.last_service.event || '') + ' · ' + (runtime.last_service.at || '')
+                value: (runtime.last_service.event || '') + (runtime.last_service.reason ? ' (' + runtime.last_service.reason + ')' : '') + ' · ' + (runtime.last_service.at || '')
               })
             : null,
           service && service.data
@@ -770,10 +820,12 @@ function WalletTab({ wallet, balances, settings, patchSettings }) {
       jsxs('div', { style: S.card, children: [
         jsx('div', { style: S.label, children: 'Value' }),
         jsx('div', { style: S.value, children: usd(balance.total_usd) }),
-        jsx(Row, { label: 'TFUEL', value: num(balance.tfuel, 4) + (balance.tfuel_usd ? ' @ ' + usd(balance.tfuel_usd) : '') }),
+        jsx(Row, { label: 'Liquid TFUEL', value: num(balance.tfuel, 4) + (balance.tfuel_usd ? ' @ ' + usd(balance.tfuel_usd) : '') }),
+        jsx(Row, { label: 'Pending rewards', value: num(balance.pending_tfuel, 4) + ' TFUEL' }),
+        jsx(Row, { label: 'Total TFUEL', value: num(balance.total_tfuel, 4) + ' TFUEL' }),
         jsx(Row, { label: 'Price source', value: balance.price_source || '—' }),
         balance.price_error ? jsx('div', { style: S.warning, children: 'USD price unavailable: ' + balance.price_error }) : null,
-        jsx('div', { style: { ...S.small, marginTop: '4px' }, children: 'Liquid TFUEL only; staked TFUEL is shown in the Edge Node app and the explorer.' })
+        jsx('div', { style: { ...S.small, marginTop: '4px' }, children: 'Liquid TFUEL plus pending worker rewards; staked TFUEL is shown in the Edge Node app and the explorer.' })
       ] }),
       jsxs('div', { style: S.card, children: [
         jsx('div', { style: S.label, children: 'Auto-send TFUEL to Theta EdgeCloud' }),

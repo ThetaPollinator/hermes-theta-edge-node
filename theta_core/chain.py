@@ -11,8 +11,9 @@ from typing import Any
 ETH_RPC = "https://eth-rpc-api.thetatoken.org/rpc"
 PRICE_URL = "https://api.coingecko.com/api/v3/simple/price?ids=theta-fuel&vs_currencies=usd"
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
-USER_AGENT = "hermes-theta-edge-node/0.4"
+USER_AGENT = "hermes-theta-edge-node/0.5"
 _CACHE: dict[str, Any] = {"at": 0.0, "usd": None}
+_BLOCK_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
 
 
 def _post(url: str, payload: dict[str, Any], timeout: float = 8.0) -> dict[str, Any]:
@@ -46,6 +47,27 @@ def tfuel_balance(address: str) -> float:
     if payload.get("error"):
         raise RuntimeError(str(payload["error"].get("message") or "eth_getBalance failed"))
     return int(payload["result"], 16) / 1e18
+
+
+def block_info(force: bool = False) -> dict[str, int]:
+    """Latest Theta mainnet block height and timestamp (cached 10 seconds)."""
+    now = time.time()
+    if not force and _BLOCK_CACHE["data"] and now - _BLOCK_CACHE["at"] < 10:
+        return dict(_BLOCK_CACHE["data"])
+    payload = _post(
+        ETH_RPC,
+        {"jsonrpc": "2.0", "method": "eth_getBlockByNumber", "params": ["latest", False], "id": 1},
+        timeout=6.0,
+    )
+    if payload.get("error"):
+        raise RuntimeError(str(payload["error"].get("message") or "eth_getBlockByNumber failed"))
+    result = payload.get("result") or {}
+    data = {
+        "height": int(str(result.get("number") or "0x0"), 16),
+        "timestamp": int(str(result.get("timestamp") or "0x0"), 16),
+    }
+    _BLOCK_CACHE.update(at=now, data=data)
+    return dict(data)
 
 
 def tfuel_usd(force: bool = False) -> float:

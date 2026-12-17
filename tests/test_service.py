@@ -40,6 +40,7 @@ class ServiceTests(unittest.TestCase):
         )
         self.env.start()
         service._LAST.update(launch_attempt=0.0, sweep_attempt=0.0)
+        service._RESUMED = False
 
     def tearDown(self):
         self.env.stop()
@@ -136,6 +137,50 @@ class ServiceTests(unittest.TestCase):
         self.assertAlmostEqual(sent["amount"], 9.95, places=6)
         self.assertEqual(sent["private_key"], PK)
         self.assertEqual(result["tx_hash"], "0x" + "11" * 32)
+
+
+    def test_resume_on_launch_runs_once_when_keep_alive_off(self):
+        from theta_core import state
+
+        state.save_settings({"keep_alive": False, "auto_launch": True, "last_running": True})
+        launched = []
+        with patch.object(service.installer, "find_exe", return_value=self.exe), patch.object(
+            service.installer, "node_process_running", return_value=False
+        ), patch.object(service, "_edgecore_up", return_value=False), patch.object(
+            service.installer, "launch", side_effect=lambda exe: launched.append(exe)
+        ):
+            first = service.tick()
+            service._LAST["launch_attempt"] = 0.0
+            second = service.tick()
+        self.assertEqual(first["node"], "launched")
+        self.assertEqual(second["node"], "idle")
+        self.assertEqual(launched, [self.exe])
+        self.assertEqual(state.load_runtime()["last_service"]["reason"], "resume")
+
+    def test_paused_stop_blocks_keep_alive_launch(self):
+        from theta_core import state
+
+        state.save_settings({"keep_alive": True, "last_running": False})
+        state.save_runtime({"paused": True})
+        with patch.object(service.installer, "find_exe", return_value=self.exe), patch.object(
+            service.installer, "node_process_running", return_value=False
+        ), patch.object(service, "_edgecore_up", return_value=False), patch.object(
+            service.installer, "launch", side_effect=AssertionError("must not launch")
+        ):
+            actions = service.tick()
+        self.assertEqual(actions["node"], "stopped")
+
+    def test_supervisor_heartbeat_recorded(self):
+        from theta_core import state
+
+        state.save_settings({"keep_alive": False})
+        with patch.object(service.installer, "find_exe", return_value=self.exe), patch.object(
+            service.installer, "node_process_running", return_value=True
+        ), patch.object(service, "_edgecore_up", return_value=True):
+            service.tick()
+        beat = state.load_runtime()["supervisor"]
+        self.assertTrue(beat["at"])
+        self.assertIn("pid", beat)
 
 
 if __name__ == "__main__":

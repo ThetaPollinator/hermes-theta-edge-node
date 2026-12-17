@@ -31,11 +31,11 @@ Then open **Capabilities → Plugins** and enable **Theta Edge Node**. The deskt
 
 ## What it does
 
-- **Node** — first-run setup downloads the official Theta Edge Node installer, verifies its pinned SHA-256 and Theta Labs Authenticode certificate, installs it, and launches it. After that: launch, stop, reinstall/update, version, holder address, sync/peer status, pending/paid TFUEL rewards, a 7-day rewards sparkline, offline notification, node logs and **Copy diagnostics**.
+- **Node** — first-run setup downloads the official Theta Edge Node installer, verifies its pinned SHA-256 and Theta Labs Authenticode certificate, installs it, and launches it. After that: launch, stop, reinstall/update, app version (`Theta Edge Node.exe` 5.x file version), core build, holder address, sync state derived from the chain head (lag in blocks and block age), peer count, pending wallet balance and recent-job TFUEL rewards from the encoder/renderer workers, a 7-day rewards sparkline, offline notification, node logs and **Copy diagnostics**.
 - **Install recovery** — the 5.2.26 installer unpacks to `%LOCALAPPDATA%\Programs\theta-pgn` and writes no `InstallLocation` registry value. The plugin scans `Programs\*`, the Uninstall registry keys (`InstallLocation`, `DisplayIcon`, `UninstallString`) and the usual fixed folders. **Recheck install** rescans on demand; a finished install is detected without restarting Hermes, and install progress is persisted so a restart resumes with the right state. If nothing is found the page tells the user to finish the installer window and recheck, or restart Hermes, which rescans at startup.
-- **Uptime** — Hermes supervises the node: with **Keep node running** on, the plugin's supervisor thread checks every 45 seconds and relaunches `Theta Edge Node.exe` if it stopped while Hermes is running. **Start at Windows login** adds or removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ThetaEdgeNode`. **Resume on Hermes launch** starts the node when Hermes opens if it was running at last exit.
-- **Wallet** — reads the Edge Node's own internal wallet (`%APPDATA%\Theta Edge Node\ThetaEdgeNode\edgecore\mainnet\key\encrypted\<address>`, no `.json` suffix). Shows the address, liquid TFUEL balance and USD value. **Back up keystore to plugin data** copies the keystore into `plugin-data\theta-edge-node\keystore\` with a user-only ACL through `icacls`.
-- **Wallet login** — sign in once with the node wallet password. The plugin verifies it by decrypting the keystore, backs up the keystore, and saves the password as a login item in the **Hermes credential vault** (`agent.vault_store`, encrypted at rest by the local vault key). The password is never written to plugin data, settings, logs or tool results. **Forget saved password** removes the vault item.
+- **Uptime** — the supervisor starts when Hermes loads the plugin (not only when the Theta page is opened). With **Keep node running** on, it checks every 45 seconds and relaunches `Theta Edge Node.exe` if it stopped while Hermes is running. **Start at Windows login** writes or removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ThetaEdgeNode`; the page reads the registry entry as the source of truth. **Resume on Hermes launch** starts the node once when Hermes opens if it was running at last exit, even with Keep running off. Pressing **Stop node** pauses uptime for the rest of that Hermes session so the supervisor does not fight the user; the next Hermes launch clears the pause.
+- **Wallet** — reads the Edge Node's own internal wallet (`%APPDATA%\Theta Edge Node\ThetaEdgeNode\edgecore\mainnet\key\encrypted\<address>`, no `.json` suffix). Shows the address, liquid TFUEL, pending worker rewards, total TFUEL and USD value. **Back up keystore to plugin data** (and the first status read) copies the keystore into `plugin-data\theta-edge-node\keystore\` with a user-only ACL through `icacls`.
+- **Wallet login** — when the keystore is found and the vault has no password, both the Node and Wallet tabs prompt for the node wallet password once. The plugin verifies it by decrypting the keystore, backs up the keystore, and saves the password as a login item in the **Hermes credential vault** (`agent.vault_store`, encrypted at rest by the local vault key). The password is never written to plugin data, settings, logs or tool results. **Forget saved password** removes the vault item.
 - **Auto-send TFUEL to Theta EdgeCloud** — in the Wallet tab, paste the TFUEL deposit address from the Theta EdgeCloud dashboard (Billing), choose a minimum balance and a fee reserve, and turn the toggle on. When the node wallet holds at least the minimum, the supervisor sends `balance − reserve` to that address. The page also has **Send now** and shows the last sweep (amount, destination, transaction hash).
 - **Agent tools** — five tools on the `theta_edge_node` toolset:
   - `theta_node_status` — node, service, wallet and vault state (no secrets).
@@ -57,8 +57,8 @@ desktop/plugin.js            Desktop page + sidebar nav row + ⌘K command + sta
 theta_core/state.py          Settings and runtime record in plugin-data
 theta_core/installer.py      Installer download/verify/run, exe discovery, startup registry, logs
 theta_core/keystore.py       Keystore locate/decrypt, plugin backup, Hermes vault login storage
-theta_core/chain.py          TFUEL balance and USD price (read-only)
-theta_core/edge_rpc.py       Local Edge Node RPC (127.0.0.1:15888 / :17888)
+theta_core/chain.py          TFUEL balance, USD price and chain head height (read-only)
+theta_core/edge_rpc.py       Local Edge Node RPC: edgecore :17888, edgeencoder :17935, edgerenderer :17936 (+ best-effort lavita/fedml rewards)
 theta_core/tx.py             Pure-Python secp256k1 (RFC 6979) + RLP + EIP-155 TFUEL transfer
 theta_core/service.py        Uptime supervisor thread + TEC auto-sweep
 tests/                       Python tests + Node desktop smoke test
@@ -68,7 +68,9 @@ The desktop half registers `ROUTES_AREA` (`/theta-edge-node`), `SIDEBAR_NAV_AREA
 
 ## How it reads and writes the node
 
-- Local RPC: `http://127.0.0.1:15888/rpc` (`edgelauncher.GetPastJobs`) and `http://127.0.0.1:17888/rpc` (`edgecore.GetVersion`, `GetStatus`, `GetPeers`, `GetEdgeNodeSummary`). A launcher RPC timeout does not mark a running node offline; rewards show as unavailable.
+- Local RPC: `http://127.0.0.1:17888/rpc` (`edgecore.GetVersion`, `GetStatus`, `GetPeers`, `GetEdgeNodeSummary`), `http://127.0.0.1:17935/rpc` (`edgeencoder.GetTVAStatus`: `pending_tfuel`, `recent_jobs`) and `http://127.0.0.1:17936/rpc` (`edgerenderer.GetStatus`: `pending_balances`, `past_jobs`). `edgelauncher.GetPastJobs` on `:15888` blocks on remote calls and is no longer used.
+- Pending rewards = encoder `pending_tfuel` + renderer `pending_balances` + lavita/fedml `pending_rewards` when those public services answer. Lavita (`modelsvc.lavita.ai`) and FedML (`fedml-reward-svc.thetatoken.org`, local `:40800`) are queried with a 1.2 s timeout, cached 5 minutes and backed off 10 minutes after a failure; a timeout never marks the node offline.
+- Sync: `edgecore.GetStatus` has no `synced` field, so the plugin compares the node's `current_height`/`current_time` with `eth_getBlockByNumber("latest")` (synced when within 10 blocks and 120 s). Peers come from `edgecore.GetPeers` (`{"peers": [...]}`).
 - Node wallet keystore: `%APPDATA%\Theta Edge Node\ThetaEdgeNode\edgecore\mainnet\key\encrypted` (and the older `edgecore\key\encrypted`, `edgeencoder`, `edgerenderer`, `%APPDATA%\Theta Edge Node\edgecore\key\encrypted`, `%USERPROFILE%\.edgelauncher\edgecore\key\encrypted`), plus the plugin's own backup under `plugin-data\theta-edge-node\keystore`.
 - TFUEL balance, price, nonce, gas price and broadcast: `https://eth-rpc-api.thetatoken.org/rpc` (chain 361: `eth_getBalance`, `eth_getTransactionCount`, `eth_gasPrice`, `eth_sendRawTransaction`), `https://api.coingecko.com/api/v3/simple/price?ids=theta-fuel&vs_currencies=usd`.
 
@@ -82,9 +84,11 @@ The desktop half registers `ROUTES_AREA` (`/theta-edge-node`), `SIDEBAR_NAV_AREA
 | `https://s3.us-east-2.amazonaws.com/assets.thetatoken.org/...` | Installer redirect target; host is allowlisted |
 | `https://eth-rpc-api.thetatoken.org/rpc` | Public TFUEL balance/nonce/gas reads; signed transaction broadcast when a sweep or agent send runs |
 | `https://api.coingecko.com/api/v3/simple/price` | Public TFUEL/USD price |
-| `http://127.0.0.1:15888` / `:17888` | Local Edge Node RPC |
+| `https://modelsvc.lavita.ai/past_jobs`, `/pending_rewards?wallet_address=…` | Lavita worker job history and pending rewards (public wallet address) |
+| `https://fedml-reward-svc.thetatoken.org/pending_rewards?wallet_address=…` | FedML pending rewards (public wallet address) |
+| `http://127.0.0.1:17888`, `:17935`, `:17936`, `:40800` | Local Edge Node RPC |
 
-**Data that leaves the machine:** the public node wallet address in balance and price queries, and a signed TFUEL transaction when the user (or an enabled agent tool) sends value. No private key, no telemetry, no analytics, no LLM calls.
+**Data that leaves the machine:** the public node wallet address in balance, price and reward queries (`eth-rpc-api`, CoinGecko, `modelsvc.lavita.ai`, `fedml-reward-svc`), and a signed TFUEL transaction when the user (or an enabled agent tool) sends value. No private key, no telemetry, no analytics, no LLM calls.
 
 **Local state:** `%LOCALAPPDATA%\hermes\plugin-data\theta-edge-node\` holds `settings.json`, `runtime.json` (last service event, last sweep, last agent send), `install-progress.json`, `downloads\ThetaEdgeNodeSetup.exe`, `verify_signature.ps1`, `keystore\<address>.json` (plugin backup, user-only ACL) and `keystore\` is restricted to the current user. Wallet passwords live only in the Hermes credential vault (`vault.json.enc` + the local vault key), not in plugin data.
 

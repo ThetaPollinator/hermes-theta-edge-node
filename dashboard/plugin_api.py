@@ -31,6 +31,30 @@ _BOOL_SETTINGS = ("auto_launch", "keep_alive", "start_on_login", "sweep_enabled"
 _NUMBER_SETTINGS = ("sweep_min_tfuel", "sweep_reserve_tfuel", "agent_spend_max_tfuel")
 
 
+def _schedule_service_start() -> None:
+    """Start the uptime supervisor when the gateway imports this API.
+
+    Hermes mounts plugin_api.py at web-server startup, so this runs on every
+    Hermes launch even before the Theta page is opened. The short delay keeps
+    boot fast and lets a short-lived validation process (plugins doctor) exit
+    without starting anything.
+    """
+    if os.environ.get("THETA_DISABLE_SUPERVISOR"):
+        return
+
+    def _boot() -> None:
+        time.sleep(4)
+        try:
+            service.ensure_started()
+        except Exception:
+            pass
+
+    threading.Thread(target=_boot, name="theta-edge-node-boot", daemon=True).start()
+
+
+_schedule_service_start()
+
+
 def _client_is_local(request: Request) -> bool:
     host = getattr(request.client, "host", "") if request.client else ""
     return host in LOCAL_HOSTS
@@ -94,7 +118,6 @@ def node_status() -> dict[str, Any]:
         if exe is not None:
             state.save_settings({"edge_node_path": str(exe)})
             settings = state.load_settings()
-    status = edge_rpc.node_status()
     wallet_address, wallet_path = _wallet_address()
     if wallet_address and keystore.stored_keystore() is None:
         # First time the node's wallet is seen: keep the plugin's own secure
@@ -103,6 +126,11 @@ def node_status() -> dict[str, Any]:
             keystore.store_keystore()
         except keystore.KeystoreError:
             pass
+    status = edge_rpc.node_status(
+        app_version=installer.file_version(exe),
+        address=wallet_address,
+    )
+    vault = keystore.vault_status(wallet_address)
     status.update(
         {
             "installed": bool(exe),
@@ -110,9 +138,11 @@ def node_status() -> dict[str, Any]:
             "process_running": installer.node_process_running(),
             "keystore_path": wallet_path,
             "wallet_address": wallet_address,
+            "wallet_unlocked": bool(vault.get("unlocked")),
             "settings": settings,
             "startup_value": installer.startup_registered_value(),
             "runtime": state.load_runtime(),
+            "supervisor": service.supervisor_status(),
         }
     )
     return status
@@ -162,6 +192,7 @@ def node_launch() -> Any:
     if not exe:
         return _error("Theta Edge Node is not installed", 409)
     try:
+        state.save_runtime({"paused": False})
         installer.launch(exe)
     except ValueError as exc:
         return _error(str(exc), 409)
@@ -172,6 +203,7 @@ def node_launch() -> Any:
 @router.post("/node/stop")
 def node_stop() -> dict[str, Any]:
     installer.stop()
+    state.save_runtime({"paused": True})
     state.save_settings({"last_running": False})
     return {"ok": True}
 
@@ -201,6 +233,9 @@ def service_status() -> dict[str, Any]:
         "keep_alive": bool(settings.get("keep_alive")),
         "start_on_login": bool(settings.get("start_on_login")),
         "startup_value": installer.startup_registered_value(),
+        "auto_launch": bool(settings.get("auto_launch")),
+        "paused": bool(state.load_runtime().get("paused")),
+        "supervisor": service.supervisor_status(),
         "last_service": state.load_runtime().get("last_service"),
         "last_sweep": state.load_runtime().get("last_sweep"),
     }
@@ -256,9 +291,20 @@ def wallet_balances() -> Any:
     if not address:
         return {"exists": False}
     try:
-        return {"exists": True, **chain.wallet_value(address)}
+        value = chain.wallet_value(address)
     except Exception as exc:  # noqa: BLE001 - network failure is a pane state
         return _error(f"balance lookup failed: {exc}", 502)
+    pending = 0.0
+    try:
+        pending = float(edge_rpc.rewards_summary(address=address).get("pending_tfuel", 0.0))
+    except Exception:  # noqa: BLE001 - pending rewards are optional next to the liquid balance
+        pending = 0.0
+    return {
+        "exists": True,
+        **value,
+        "pending_tfuel": round(pending, 6),
+        "total_tfuel": round(float(value.get("tfuel", 0.0)) + pending, 6),
+    }
 
 
 @router.post("/wallet/import-keystore")
@@ -304,6 +350,7 @@ async def wallet_unlock(request: Request) -> Any:
         "ok": True,
         "address": address,
         "vault": saved,
+        "unlocked": True,
         "keystore_backed_up": not stored_error,
         "backup_error": stored_error,
         "keystore_path": str(path),
@@ -385,7 +432,12 @@ async def export_wallet(request: Request) -> Any:
 
 @router.get("/settings")
 def get_settings() -> dict[str, Any]:
-    return state.load_settings()
+    settings = state.load_settings()
+    # The Windows Run entry is the source of truth for Start at Windows login.
+    registered = installer.start_on_login_enabled()
+    if bool(settings.get("start_on_login")) != registered:
+        settings = state.save_settings({"start_on_login": registered})
+    return settings
 
 
 def _validate_settings(body: dict[str, Any]) -> tuple[dict[str, Any], str]:

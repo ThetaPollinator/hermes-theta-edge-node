@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ID = "theta-edge-node"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 DEFAULT_SETTINGS: dict[str, Any] = {
     # Resume the node when Hermes starts if it was running when Hermes last exited.
     "auto_launch": True,

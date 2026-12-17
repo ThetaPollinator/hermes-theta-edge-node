@@ -1,14 +1,16 @@
 """Uptime supervisor and TEC auto-sweep for the Theta Edge Node.
 
 One daemon thread per plugin process. It keeps the node running while Hermes
-is up (when keep_alive is on) and sweeps newly paid TFUEL to the user's Theta
-EdgeCloud deposit address (when the sweep toggle is on and a wallet password is
-saved in the Hermes vault). Every action is written to runtime.json for the
-page; nothing here logs a password or a private key.
+is up (when keep_alive is on), resumes it once at Hermes launch when
+auto_launch is on and it was running at last exit, and sweeps newly paid TFUEL
+to the user's Theta EdgeCloud deposit address (when the sweep toggle is on and
+a wallet password is saved in the Hermes vault). Every action is written to
+runtime.json for the page; nothing here logs a password or a private key.
 """
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -24,7 +26,7 @@ _LOCK = threading.Lock()
 _THREAD: threading.Thread | None = None
 _STOP = threading.Event()
 _LAST = {"launch_attempt": 0.0, "sweep_attempt": 0.0}
-_PUBLIC_LOCK = threading.Lock()
+_RESUMED = False
 
 
 def _now() -> str:
@@ -53,6 +55,22 @@ def _record_sweep(payload: dict[str, Any]) -> None:
         pass
 
 
+def _record_heartbeat(actions: dict[str, Any] | None = None) -> None:
+    try:
+        state.save_runtime(
+            {
+                "supervisor": {
+                    "pid": os.getpid(),
+                    "at": _now(),
+                    "tick": TICK_SECONDS,
+                    "actions": actions or {},
+                }
+            }
+        )
+    except Exception:
+        pass
+
+
 def ensure_started() -> bool:
     """Start the supervisor thread once per process. Safe to call often."""
     global _THREAD
@@ -69,10 +87,40 @@ def stop_supervisor() -> None:
     _STOP.set()
 
 
+def supervisor_status() -> dict[str, Any]:
+    """Liveness of the in-process supervisor, from its heartbeat."""
+    runtime = state.load_runtime()
+    raw_beat = runtime.get("supervisor")
+    beat: dict[str, Any] = raw_beat if isinstance(raw_beat, dict) else {}
+    at = str(beat.get("at") or "")
+    alive = False
+    if at:
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(at)).total_seconds()
+            alive = age <= TICK_SECONDS * 3
+        except ValueError:
+            alive = False
+    return {
+        "alive": alive,
+        "thread": bool(_THREAD is not None and _THREAD.is_alive()),
+        "pid": beat.get("pid"),
+        "at": at,
+        "actions": beat.get("actions") or {},
+    }
+
+
 def _loop() -> None:
+    global _RESUMED
     # Let Hermes finish booting before the first supervision pass.
     if _STOP.wait(5):
         return
+    # "paused" is session-scoped: a stop pressed while Hermes was running must
+    # not block the next session's Keep running / Resume settings.
+    try:
+        state.save_runtime({"paused": False})
+    except Exception:
+        pass
+    _RESUMED = False
     while not _STOP.is_set():
         try:
             tick()
@@ -84,31 +132,54 @@ def _loop() -> None:
 
 def tick() -> dict[str, Any]:
     """One supervision pass. Returns the actions taken (used by tests)."""
+    global _RESUMED
     settings = state.load_settings()
+    runtime = state.load_runtime()
+    paused = bool(runtime.get("paused"))
     actions: dict[str, Any] = {}
 
     # ---- node uptime -------------------------------------------------------
     exe = installer.find_exe(settings.get("edge_node_path", ""))
     if exe is None and settings.get("keep_alive"):
         exe = installer.rescan()
-    if settings.get("keep_alive") and exe is not None:
-        alive = installer.node_process_running() or _edgecore_up()
-        if alive:
-            if not settings.get("last_running"):
-                state.save_settings({"last_running": True})
-            actions["node"] = "running"
-        elif time.time() - _LAST["launch_attempt"] >= LAUNCH_BACKOFF_SECONDS:
-            _LAST["launch_attempt"] = time.time()
-            try:
-                installer.launch(exe)
-                state.save_settings({"last_running": True})
-                _record_service("launched", exe=str(exe))
-                actions["node"] = "launched"
-            except Exception as exc:  # noqa: BLE001
-                _record_service("launch_failed", error=str(exc))
-                actions["node"] = "launch_failed"
+    alive = installer.node_process_running() or _edgecore_up()
+
+    if exe is not None and alive:
+        if paused or not settings.get("last_running"):
+            state.save_settings({"last_running": True})
+            if paused:
+                state.save_runtime({"paused": False})
+        actions["node"] = "running"
+        _RESUMED = True
+
+    if exe is not None and not alive:
+        reason = ""
+        if settings.get("keep_alive") and not paused:
+            reason = "keep_alive"
+        elif (
+            not _RESUMED
+            and settings.get("auto_launch")
+            and settings.get("last_running")
+            and not paused
+        ):
+            reason = "resume"
+        if reason:
+            if time.time() - _LAST["launch_attempt"] >= LAUNCH_BACKOFF_SECONDS:
+                _LAST["launch_attempt"] = time.time()
+                try:
+                    installer.launch(exe)
+                    state.save_settings({"last_running": True})
+                    state.save_runtime({"paused": False})
+                    _record_service("launched", exe=str(exe), reason=reason)
+                    actions["node"] = "launched"
+                except Exception as exc:  # noqa: BLE001
+                    _record_service("launch_failed", error=str(exc), reason=reason)
+                    actions["node"] = "launch_failed"
+            else:
+                actions["node"] = "backoff"
         else:
-            actions["node"] = "backoff"
+            actions["node"] = "stopped" if paused else "idle"
+        _RESUMED = True
 
     # ---- auto sweep to Theta EdgeCloud ------------------------------------
     if settings.get("sweep_enabled") and settings.get("tec_receive_address"):
@@ -119,6 +190,8 @@ def tick() -> dict[str, Any]:
             except Exception as exc:  # noqa: BLE001
                 _record_sweep({"status": "error", "error": str(exc)})
                 actions["sweep"] = {"status": "error", "error": str(exc)}
+
+    _record_heartbeat(actions)
     return actions
 
 

@@ -1,5 +1,5 @@
 name: theta-edge-node
-version: "0.4.0"
+version: "0.5.0"
 description: "Theta Edge Node control room for Hermes Desktop: verified install and rescan, uptime supervision, startup at login, wallet vault login, TEC TFUEL auto-sweep and agent tools."
 author: "Lee P. Mannion"
 manifest_version: 2

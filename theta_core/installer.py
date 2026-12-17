@@ -238,6 +238,61 @@ def find_exe(override: str = "") -> Path | None:
     return None
 
 
+_VERSION_CACHE: dict[str, str] = {}
+
+
+def file_version(exe: Path | None) -> str:
+    """Product/File version of Theta Edge Node.exe (e.g. '5.2.26.0').
+
+    The edgecore RPC reports an internal build string (0.0.1); the version the
+    user recognizes is the Windows file version of the installed app.
+    """
+    if exe is None:
+        return ""
+    key = str(exe)
+    if key in _VERSION_CACHE:
+        return _VERSION_CACHE[key]
+    version = ""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            api = ctypes.windll.version
+            size = api.GetFileVersionInfoSizeW(key, None)
+            if size:
+                buffer = ctypes.create_string_buffer(size)
+                if api.GetFileVersionInfoW(key, 0, size, buffer):
+                    pointer = ctypes.c_void_p()
+                    length = wintypes.UINT()
+                    if api.VerQueryValueW(buffer, "\\", ctypes.byref(pointer), ctypes.byref(length)):
+
+                        class _FixedFileInfo(ctypes.Structure):
+                            _fields_ = [
+                                ("dwSignature", wintypes.DWORD),
+                                ("dwStrucVersion", wintypes.DWORD),
+                                ("dwFileVersionMS", wintypes.DWORD),
+                                ("dwFileVersionLS", wintypes.DWORD),
+                                ("dwProductVersionMS", wintypes.DWORD),
+                                ("dwProductVersionLS", wintypes.DWORD),
+                                ("dwFileFlagsMask", wintypes.DWORD),
+                                ("dwFileFlags", wintypes.DWORD),
+                                ("dwFileOS", wintypes.DWORD),
+                                ("dwFileType", wintypes.DWORD),
+                                ("dwFileSubtype", wintypes.DWORD),
+                                ("dwFileDateMS", wintypes.DWORD),
+                                ("dwFileDateLS", wintypes.DWORD),
+                            ]
+
+                        info = ctypes.cast(pointer, ctypes.POINTER(_FixedFileInfo)).contents
+                        high, low = info.dwFileVersionMS, info.dwFileVersionLS
+                        version = f"{high >> 16}.{high & 0xFFFF}.{low >> 16}.{low & 0xFFFF}"
+        except Exception:
+            version = ""
+    _VERSION_CACHE[key] = version
+    return version
+
+
 def rescan() -> Path | None:
     """Scan the box for an installed Theta Edge Node and remember its path.
 
@@ -405,7 +460,7 @@ def download_and_install() -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         request = urllib.request.Request(
-            DOWNLOAD_URL, headers={"User-Agent": "hermes-theta-edge-node/0.3"}
+            DOWNLOAD_URL, headers={"User-Agent": "hermes-theta-edge-node/0.5"}
         )
         with urllib.request.urlopen(request, timeout=60) as response:
             final_url = response.geturl()

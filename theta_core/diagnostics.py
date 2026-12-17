@@ -26,7 +26,10 @@ def collect() -> dict[str, Any]:
         "version": state.VERSION,
         "platform": platform.platform(),
         "python": sys.version.split()[0],
-        "node": edge_rpc.node_status(),
+        "node": edge_rpc.node_status(
+            app_version=installer.file_version(exe),
+            address=address,
+        ),
         "install": installer.progress(),
         "exe_path": str(exe) if exe else "",
         "startup_value": installer.startup_registered_value(),
